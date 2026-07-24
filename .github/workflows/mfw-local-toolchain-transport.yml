@@ -1,0 +1,103 @@
+name: MFW local toolchain transport
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/mfw-local-toolchain-transport.yml
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install required toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt,clippy
+          rustup toolchain install nightly-2026-06-22 --profile minimal --component rustfmt,clippy,rust-src
+          rustc +1.91.1 --version --verbose
+          cargo +1.91.1 --version --verbose
+          rustc +nightly-2026-06-22 --version --verbose
+          cargo +nightly-2026-06-22 --version --verbose
+
+      - name: Fetch canonical RMCP public dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rmcp-deps/src"
+          cat > "$RUNNER_TEMP/rmcp-deps/Cargo.toml" <<'TOML'
+          [package]
+          name = "mfw-rmcp-dependency-transport"
+          version = "0.0.0"
+          edition = "2024"
+          rust-version = "1.91"
+
+          [dependencies]
+          anyhow = "1"
+          base64 = "0.22"
+          blake3 = "1"
+          chrono = { version = "0.4", features = ["serde", "clock"] }
+          clap = { version = "4.5", features = ["derive"] }
+          ed25519-dalek = { version = "2", features = ["serde"] }
+          fs2 = "0.4"
+          prettyplease = "0.2"
+          proc-macro2 = "1"
+          quote = "1"
+          rmcp = { version = "2.2.0", features = ["server", "transport-io", "macros", "schemars"] }
+          schemars = { version = "1.1", features = ["chrono04", "uuid1"] }
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+          syn = { version = "2", features = ["full", "extra-traits", "parsing"] }
+          thiserror = "2"
+          tokio = { version = "1", features = ["full"] }
+          tracing = "0.1"
+          tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+          uuid = { version = "1", features = ["v4", "serde"] }
+
+          [dev-dependencies]
+          tempfile = "3"
+          TOML
+          printf '%s\n' 'pub fn transport_only() {}' > "$RUNNER_TEMP/rmcp-deps/src/lib.rs"
+          cargo +1.91.1 generate-lockfile --manifest-path "$RUNNER_TEMP/rmcp-deps/Cargo.toml"
+          cargo +1.91.1 fetch --locked --manifest-path "$RUNNER_TEMP/rmcp-deps/Cargo.toml"
+          mkdir -p "$RUNNER_TEMP/bootstrap/metadata"
+          cp "$RUNNER_TEMP/rmcp-deps/Cargo.lock" "$RUNNER_TEMP/bootstrap/metadata/mfw-rmcp.Cargo.lock"
+
+      - name: Install just
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.91.1 install just --locked --root "$RUNNER_TEMP/bootstrap/tools"
+          "$RUNNER_TEMP/bootstrap/tools/bin/just" --version
+
+      - name: Package compiler and cache payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.91.1 --version --verbose > "$RUNNER_TEMP/bootstrap/metadata/rustc-1.91.1.txt"
+          cargo +1.91.1 --version --verbose > "$RUNNER_TEMP/bootstrap/metadata/cargo-1.91.1.txt"
+          rustc +nightly-2026-06-22 --version --verbose > "$RUNNER_TEMP/bootstrap/metadata/rustc-nightly.txt"
+          cargo +nightly-2026-06-22 --version --verbose > "$RUNNER_TEMP/bootstrap/metadata/cargo-nightly.txt"
+          tar -C "$HOME" --zstd -cf "$RUNNER_TEMP/bootstrap/rust-toolchains-and-cache.tar.zst" \
+            .rustup/toolchains/1.91.1-x86_64-unknown-linux-gnu \
+            .rustup/toolchains/nightly-2026-06-22-x86_64-unknown-linux-gnu \
+            .cargo/registry \
+            $([ -d "$HOME/.cargo/git" ] && printf '%s' '.cargo/git' || true)
+          sha256sum "$RUNNER_TEMP/bootstrap/rust-toolchains-and-cache.tar.zst" \
+            > "$RUNNER_TEMP/bootstrap/SHA256SUMS"
+          du -sh "$RUNNER_TEMP/bootstrap"
+
+      - name: Upload transport payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: mfw-local-rust-bootstrap
+          path: ${{ runner.temp }}/bootstrap
+          retention-days: 1
+          if-no-files-found: error
